@@ -1,0 +1,615 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Mini Block Builder — 2D 블록 쌓기/채굴 게임</title>
+  <style>
+    :root{
+      --bg:#9be7ff;
+      --hud-bg: rgba(0,0,0,0.45);
+      --tile: 32px;
+    }
+    html,body{height:100%;margin:0;font-family:Inter,system-ui,Segoe UI,Roboto,"Noto Sans KR",sans-serif;background:
+      linear-gradient(180deg,#b8f0ff 0%, #e8fbf6 60%, #cfeadf 100%);}
+    #game-wrap{width:100%;height:100%;display:flex;align-items:center;justify-content:center;padding:20px;box-sizing:border-box}
+    canvas{border-radius:12px;box-shadow:0 8px 40px rgba(10,40,20,0.12);background:linear-gradient(#87d1ff,#dffaf6);touch-action:none}
+    /* HUD */
+    .hud{
+      position:fixed;left:18px;top:18px;color:#fff;padding:8px 12px;border-radius:12px;background:var(--hud-bg);backdrop-filter: blur(6px);
+      display:flex;gap:12px;align-items:center;z-index:30
+    }
+    .hotbar{display:flex;gap:8px}
+    .slot{width:44px;height:44px;border-radius:8px;background:rgba(255,255,255,0.06);display:flex;align-items:center;justify-content:center;border:2px solid rgba(255,255,255,0.06)}
+    .slot.selected{outline:3px solid rgba(255,255,255,0.18)}
+    .slot .icon{font-size:16px;pointer-events:none}
+    .info{font-size:13px;opacity:0.95}
+    /* Touch controls (mobile) */
+    .touch-controls{position:fixed;right:14px;bottom:18px;display:flex;flex-direction:column;gap:10px;z-index:40}
+    .dpad{width:140px;height:140px;border-radius:16px;background:rgba(0,0,0,0.06);display:grid;grid-template-columns:repeat(3,1fr);grid-template-rows:repeat(3,1fr);gap:6px;padding:8px}
+    .dpad button{border-radius:8px;border:none;background:rgba(255,255,255,0.06);flex:1}
+    .action-row{display:flex;gap:8px;justify-content:flex-end}
+    .action-btn{width:64px;height:64px;border-radius:18px;border:none;background:linear-gradient(180deg,#66c28a,#2f8f5a);color:white;font-weight:700;font-size:18px;box-shadow:0 6px 18px rgba(0,0,0,0.14)}
+    /* small screen tweaks */
+    @media (max-width:640px){
+      canvas{width:100%;height:66vh}
+      .hud{left:12px;top:12px}
+    }
+    /* tooltips / little guide */
+    .guide{position:fixed;left:18px;bottom:18px;color:#194;z-index:20;background:rgba(255,255,255,0.85);padding:8px 10px;border-radius:10px;font-size:13px}
+  </style>
+</head>
+<body>
+  <div id="game-wrap">
+    <canvas id="c" width="960" height="560"></canvas>
+  </div>
+
+  <!-- HUD -->
+  <div class="hud" id="hud">
+    <div class="info" id="scoreText">Blocks: 0</div>
+    <div class="hotbar" id="hotbar"></div>
+  </div>
+
+  <!-- Touch controls (shown only on touch-capable devices) -->
+  <div class="touch-controls" id="touchControls" style="display:none">
+    <div class="dpad" id="dpad">
+      <button data-dir="nw"></button><button data-dir="up">▲</button><button data-dir="ne"></button>
+      <button data-dir="left">◀</button><button data-dir="center"></button><button data-dir="right">▶</button>
+      <button data-dir="sw"></button><button data-dir="down">▼</button><button data-dir="se"></button>
+    </div>
+    <div style="display:flex;gap:8px;margin-top:6px;justify-content:flex-end">
+      <button class="action-btn" id="jumpBtn">JUMP</button>
+      <button class="action-btn" id="digBtn">DIG</button>
+      <button class="action-btn" id="placeBtn">PLACE</button>
+    </div>
+  </div>
+
+  <div class="guide" id="guide">
+    WASD/화살표 이동 • 마우스 왼클릭: 채굴 • 오른클릭: 놓기 • 숫자 1-6: 블록 선택
+  </div>
+
+  <script>
+/*
+ Mini 2D Block Game (single-file)
+ - Canvas rendering
+ - Terrain generation (simple heightmap)
+ - Player physics (gravity, jump, collisions)
+ - Mining (left click) and placing (right click)
+ - Hotbar (1-6) block selection
+ - Touch controls support for tablets/phones
+ - No external assets or copyrighted content
+*/
+
+// ----- Settings -----
+const TILE = 32;                 // tile size in pixels
+const WORLD_W = 120;             // tiles
+const WORLD_H = 60;              // tiles
+const GRAVITY = 0.9;
+const JUMP_V = -12;
+const MOVE_SPEED = 3.2;
+const MAX_REACH = 5;             // max tile distance for mining/placing
+
+// block definitions
+const BLOCKS = [
+  { id:0, name:"공기", color:null, solid:false, icon:"" },
+  { id:1, name:"흙", color:"#8B5A2B", solid:true, icon:"🟫" },
+  { id:2, name:"잔디", color:"#4CAF50", solid:true, icon:"🌿" },
+  { id:3, name:"돌", color:"#7a7a7a", solid:true, icon:"⬛" },
+  { id:4, name:"나무", color:"#6b3e20", solid:true, icon:"🪵" },
+  { id:5, name:"잎", color:"#2fa84f", solid:true, icon:"🍃" }
+];
+
+// ----- Canvas & context -----
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+let vw = canvas.width, vh = canvas.height;
+
+// responsive canvas
+function resizeCanvas(){
+  // keep aspect but fit to available width
+  const wrap = document.getElementById('game-wrap');
+  const maxW = Math.min(window.innerWidth - 40, 1100);
+  const maxH = Math.min(window.innerHeight - 80, 700);
+  // choose width and height
+  const aspect = 960/560;
+  let newW = maxW, newH = Math.round(newW / aspect);
+  if(newH > maxH){ newH = maxH; newW = Math.round(newH * aspect); }
+  canvas.style.width = newW + 'px';
+  canvas.style.height = newH + 'px';
+  // keep drawing resolution stable
+  canvas.width = Math.round(newW * devicePixelRatio);
+  canvas.height = Math.round(newH * devicePixelRatio);
+  ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);
+  vw = newW; vh = newH;
+}
+window.addEventListener('resize', resizeCanvas);
+resizeCanvas();
+
+// ----- World Generation -----
+const world = new Array(WORLD_W);
+for(let x=0;x<WORLD_W;x++){
+  world[x] = new Array(WORLD_H).fill(0); // default air
+}
+
+// simple terrain: height map with Perlin-like variation using sin + random
+function generateTerrain(){
+  const base = Math.floor(WORLD_H*0.4);
+  for(let x=0;x<WORLD_W;x++){
+    const h = Math.max(6, Math.floor(base + 6*Math.sin(x*0.12) + (Math.random()*8-4)));
+    for(let y=0;y<WORLD_H;y++){
+      if(y >= h) {
+        // fill some stone deeper
+        if(y > h+6) world[x][y] = 3; // stone
+        else world[x][y] = 1; // dirt
+      } else {
+        world[x][y] = 0; // air
+      }
+    }
+    // grass top tile
+    world[x][h] = 2;
+  }
+  // add some trees
+  for(let i=0;i<20;i++){
+    const tx = Math.floor(5 + Math.random()*(WORLD_W-10));
+    // find ground
+    let gy = 0;
+    for(let y=0;y<WORLD_H;y++){
+      if(world[tx][y] !== 0 && world[tx][y] !== null){ gy = y; break; }
+    }
+    // trunk
+    for(let t=1;t<=3;t++) if(gy-t>=0) world[tx][gy-t] = 4;
+    // leaves
+    for(let lx=-2;lx<=2;lx++){
+      for(let ly=-4;ly<=-1;ly++){
+        if(Math.abs(lx)+Math.abs(ly) < 4){
+          const x2 = tx+lx, y2 = gy+ly;
+          if(x2>=0 && x2<WORLD_W && y2>=0 && y2<WORLD_H) world[x2][y2] = 5;
+        }
+      }
+    }
+  }
+}
+generateTerrain();
+
+// ----- Player -----
+const player = {
+  x: Math.floor(WORLD_W/2)*TILE + TILE/2,   // pixel coordinates
+  y: 0,
+  w: 20, h: 28,
+  vx:0, vy:0,
+  onGround:false
+};
+
+// find spawn y (just above ground)
+(function placePlayer(){
+  const spawnX = Math.floor(WORLD_W/2);
+  let gy = 0;
+  for(let y=0;y<WORLD_H;y++){
+    if(world[spawnX][y] !== 0){ gy = y; break; }
+  }
+  player.x = spawnX*TILE + TILE/2;
+  player.y = (gy-4)*TILE;
+})();
+
+// ----- Camera -----
+const cam = { x:0, y:0 };
+function updateCamera(){
+  // center camera on player
+  cam.x = player.x - vw/2;
+  cam.y = player.y - vh/2;
+  // clamp to world bounds
+  const worldPxW = WORLD_W * TILE;
+  const worldPxH = WORLD_H * TILE;
+  cam.x = Math.max(0, Math.min(cam.x, worldPxW - vw));
+  cam.y = Math.max(0, Math.min(cam.y, worldPxH - vh));
+}
+
+// ----- Input -----
+const keys = {};
+window.addEventListener('keydown', e=>{
+  keys[e.key.toLowerCase()] = true;
+  // hotbar numbers 1-6
+  if(e.key >= '1' && e.key <= '6'){
+    const idx = Number(e.key)-1;
+    selectHotbar(idx);
+  }
+});
+window.addEventListener('keyup', e=>{ keys[e.key.toLowerCase()] = false; });
+
+// mouse
+let mouse = { x:0, y:0, down:false, right:false };
+canvas.addEventListener('pointermove', e=>{
+  const rect = canvas.getBoundingClientRect();
+  const scaleX = canvas.width / rect.width / devicePixelRatio;
+  const scaleY = canvas.height / rect.height / devicePixelRatio;
+  mouse.x = (e.clientX - rect.left) / (rect.width) * vw;
+  mouse.y = (e.clientY - rect.top) / (rect.height) * vh;
+});
+canvas.addEventListener('pointerdown', e=>{
+  if(e.button === 0) mouse.down = true;
+  if(e.button === 2) mouse.right = true;
+  canvas.setPointerCapture(e.pointerId);
+});
+canvas.addEventListener('pointerup', e=>{
+  if(e.button === 0) mouse.down = false;
+  if(e.button === 2) mouse.right = false;
+  canvas.releasePointerCapture(e.pointerId);
+});
+canvas.addEventListener('contextmenu', e=>e.preventDefault()); // disable context menu
+
+// touch controls UI
+const touchControls = document.getElementById('touchControls');
+if('ontouchstart' in window || navigator.maxTouchPoints > 0){
+  touchControls.style.display = 'block';
+}
+document.getElementById('jumpBtn').addEventListener('pointerdown', ()=> keys[' '] = true);
+document.getElementById('jumpBtn').addEventListener('pointerup', ()=> keys[' '] = false);
+document.getElementById('digBtn').addEventListener('pointerdown', ()=> simulateDig());
+document.getElementById('placeBtn').addEventListener('pointerdown', ()=> simulatePlace());
+document.getElementById('dpad').addEventListener('pointerdown', (e)=>{
+  const dir = e.target.dataset.dir;
+  handleDpad(dir, true);
+});
+document.getElementById('dpad').addEventListener('pointerup', (e)=>{
+  const dir = e.target.dataset.dir;
+  handleDpad(dir, false);
+});
+function handleDpad(dir, pressing){
+  if(!dir) return;
+  if(dir === 'left') keys['arrowleft'] = pressing, keys['a'] = pressing;
+  if(dir === 'right') keys['arrowright'] = pressing, keys['d'] = pressing;
+  if(dir === 'up') keys['arrowup'] = pressing, keys['w'] = pressing;
+  if(dir === 'down') keys['arrowdown'] = pressing, keys['s'] = pressing;
+}
+
+// ----- Hotbar / Inventory -----
+const hotbarEl = document.getElementById('hotbar');
+let hotbar = [1,2,3,3,4,5]; // block ids available
+let selectedHotbar = 0;
+
+function renderHotbar(){
+  hotbarEl.innerHTML = '';
+  for(let i=0;i<6;i++){
+    const s = document.createElement('div');
+    s.className = 'slot' + (i===selectedHotbar ? ' selected' : '');
+    s.innerHTML = `<div class="icon">${BLOCKS[hotbar[i]].icon || ''}</div>`;
+    s.title = `${i+1}: ${BLOCKS[hotbar[i]].name}`;
+    s.addEventListener('click', ()=> selectHotbar(i));
+    hotbarEl.appendChild(s);
+  }
+}
+function selectHotbar(i){
+  selectedHotbar = i;
+  renderHotbar();
+}
+renderHotbar();
+
+// HUD score
+const scoreText = document.getElementById('scoreText');
+function updateHUD(){
+  // count blocks in world (not air)
+  let count = 0;
+  for(let x=0;x<WORLD_W;x++) for(let y=0;y<WORLD_H;y++) if(world[x][y] !== 0) count++;
+  scoreText.textContent = `Blocks: ${count}`;
+}
+
+// ----- Utilities -----
+function worldToTile(px, py){
+  return { tx: Math.floor(px / TILE), ty: Math.floor(py / TILE) };
+}
+function tileToWorld(tx, ty){
+  return { x: tx*TILE, y: ty*TILE };
+}
+function inWorld(tx, ty){ return tx>=0 && tx<WORLD_W && ty>=0 && ty<WORLD_H; }
+
+// check if a tile is solid (collidable)
+function isSolidTile(tx, ty){
+  if(!inWorld(tx,ty)) return false;
+  const b = world[tx][ty];
+  return b !== 0 && BLOCKS[b] && BLOCKS[b].solid;
+}
+
+// collision detection helpers
+function rectIntersectsTile(px, py, pw, ph, tx, ty){
+  const tw = TILE, th = TILE;
+  const rx = tx*TILE, ry = ty*TILE;
+  return !(px+pw <= rx || px >= rx+tw || py+ph <= ry || py >= ry+th);
+}
+
+// ----- Mining / Placing -----
+function tileUnderCursor(){
+  // get tile coordinates in world space (account for camera)
+  const wx = cam.x + mouse.x;
+  const wy = cam.y + mouse.y;
+  return worldToTile(wx, wy);
+}
+function distanceInTiles(a,b){ return Math.hypot(a.tx-b.tx, a.ty-b.ty); }
+
+function canReach(tx,ty){
+  const playerTile = worldToTile(player.x, player.y + player.h/2);
+  return distanceInTiles({tx,ty}, playerTile) <= MAX_REACH;
+}
+
+function digAt(tx,ty){
+  if(!inWorld(tx,ty)) return;
+  const id = world[tx][ty];
+  if(id === 0) return;
+  // only allow if reachable
+  if(!canReach(tx,ty)) return;
+  // remove block
+  world[tx][ty] = 0;
+  updateHUD();
+  playBeep(220,0.06);
+}
+function placeAt(tx,ty){
+  if(!inWorld(tx,ty)) return;
+  if(world[tx][ty] !== 0) return; // only place into air
+  if(!canReach(tx,ty)) return;
+  const blockId = hotbar[selectedHotbar];
+  if(blockId === 0) return;
+  // simple rule: only place if below is solid or adjacent
+  const belowSolid = inWorld(tx,ty+1) && isSolidTile(tx,ty+1);
+  const adjacentSolid = (inWorld(tx-1,ty)&&isSolidTile(tx-1,ty))||(inWorld(tx+1,ty)&&isSolidTile(tx+1,ty))||(inWorld(tx,ty-1)&&isSolidTile(tx,ty-1));
+  if(!belowSolid && !adjacentSolid) return;
+  world[tx][ty] = blockId;
+  updateHUD();
+  playBeep(440,0.04);
+}
+
+function simulateDig(){
+  const t = tileUnderCursor();
+  digAt(t.tx, t.ty);
+}
+function simulatePlace(){
+  const t = tileUnderCursor();
+  placeAt(t.tx, t.ty);
+}
+
+// mouse actions
+let mouseWasDown = false;
+canvas.addEventListener('pointerdown', (e)=>{
+  // left click = dig, right click = place
+  if(e.button === 0){
+    const t = tileUnderCursor();
+    digAt(t.tx, t.ty);
+    mouseWasDown = true;
+  } else if(e.button === 2){
+    const t = tileUnderCursor();
+    placeAt(t.tx, t.ty);
+  }
+});
+// allow dragging for repeated mining
+setInterval(()=>{
+  if(mouse.down){
+    const t = tileUnderCursor();
+    digAt(t.tx, t.ty);
+  }
+}, 180);
+
+// ----- Sound (tiny beeps) -----
+const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+function playBeep(freq,duration){
+  const o = audioCtx.createOscillator();
+  const g = audioCtx.createGain();
+  o.type = 'sine';
+  o.frequency.value = freq;
+  g.gain.value = 0.02;
+  o.connect(g); g.connect(audioCtx.destination);
+  o.start();
+  g.gain.exponentialRampToValueAtTime(0.0001, audioCtx.currentTime + (duration||0.06));
+  o.stop(audioCtx.currentTime + (duration||0.06));
+}
+
+// ----- Physics & Update -----
+function applyPhysics(){
+  // horizontal movement
+  let left = keys['arrowleft'] || keys['a'];
+  let right = keys['arrowright'] || keys['d'];
+  if(left && !right) player.vx = -MOVE_SPEED;
+  else if(right && !left) player.vx = MOVE_SPEED;
+  else player.vx = 0;
+
+  // jump
+  if((keys[' '] || keys['w'] || keys['arrowup']) && player.onGround){
+    player.vy = JUMP_V;
+    player.onGround = false;
+    playBeep(360,0.09);
+  }
+
+  // gravity
+  player.vy += GRAVITY * 0.5;
+  // clamp vy
+  if(player.vy > 18) player.vy = 18;
+
+  // move and collide
+  let newX = player.x + player.vx;
+  let newY = player.y + player.vy;
+
+  // horizontal collisions
+  // compute tiles overlapped after horizontal move
+  const leftTx = Math.floor((newX - player.w/2) / TILE);
+  const rightTx = Math.floor((newX + player.w/2 - 1) / TILE);
+  const topTy = Math.floor((player.y - player.h/2) / TILE);
+  const bottomTy = Math.floor((player.y + player.h/2 - 1) / TILE);
+  let collidedX = false;
+  for(let tx=leftTx; tx<=rightTx; tx++){
+    for(let ty=topTy; ty<=bottomTy; ty++){
+      if(isSolidTile(tx,ty)){
+        collidedX = true;
+        break;
+      }
+    }
+    if(collidedX) break;
+  }
+  if(!collidedX) player.x = newX;
+  else player.vx = 0;
+
+  // vertical collisions
+  const leftTxV = Math.floor((player.x - player.w/2) / TILE);
+  const rightTxV = Math.floor((player.x + player.w/2 - 1) / TILE);
+  const topTyV = Math.floor((newY - player.h/2) / TILE);
+  const bottomTyV = Math.floor((newY + player.h/2 - 1) / TILE);
+  let collidedY = false;
+  for(let tx=leftTxV; tx<=rightTxV; tx++){
+    for(let ty=topTyV; ty<=bottomTyV; ty++){
+      if(isSolidTile(tx,ty)){
+        collidedY = true;
+        break;
+      }
+    }
+    if(collidedY) break;
+  }
+  if(!collidedY){
+    player.y = newY;
+    player.onGround = false;
+  } else {
+    // if vy > 0 (falling) we landed on ground
+    if(player.vy > 0){
+      player.onGround = true;
+    }
+    player.vy = 0;
+  }
+}
+
+// ----- Rendering -----
+function draw(){
+  // clear
+  ctx.clearRect(0,0,vw,vh);
+
+  updateCamera();
+
+  // compute visible tile range
+  const startX = Math.floor(cam.x / TILE) - 1;
+  const endX = Math.ceil((cam.x + vw) / TILE) + 1;
+  const startY = Math.floor(cam.y / TILE) - 1;
+  const endY = Math.ceil((cam.y + vh) / TILE) + 1;
+
+  // draw sky gradient
+  const g = ctx.createLinearGradient(0,0,0,vh);
+  g.addColorStop(0,'#aee7ff'); g.addColorStop(1,'#dffaf6');
+  ctx.fillStyle = g;
+  ctx.fillRect(0,0,vw,vh);
+
+  // draw tiles
+  for(let tx = Math.max(0,startX); tx <= Math.min(WORLD_W-1,endX); tx++){
+    for(let ty = Math.max(0,startY); ty <= Math.min(WORLD_H-1,endY); ty++){
+      const id = world[tx][ty];
+      if(id === 0) continue;
+      const screenX = tx*TILE - cam.x;
+      const screenY = ty*TILE - cam.y;
+      // draw block rectangle
+      ctx.fillStyle = BLOCKS[id].color;
+      ctx.fillRect(screenX, screenY, TILE, TILE);
+      // light/shadow for tile
+      ctx.fillStyle = 'rgba(0,0,0,0.06)';
+      ctx.fillRect(screenX, screenY + TILE-6, TILE, 6);
+      // grass texture
+      if(id === 2){
+        ctx.fillStyle = 'rgba(0,0,0,0.06)';
+        ctx.fillRect(screenX+4, screenY+6, TILE-8, 3);
+      }
+      // simple leaf fuzz
+      if(id === 5){
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        ctx.fillRect(screenX+4, screenY+4, TILE-8, TILE-8);
+      }
+    }
+  }
+
+  // highlight tile under cursor
+  if(mouse.x>=0 && mouse.y>=0){
+    const t = tileUnderCursor();
+    if(inWorld(t.tx,t.ty)){
+      const sx = t.tx*TILE - cam.x, sy = t.ty*TILE - cam.y;
+      ctx.strokeStyle = 'rgba(255,255,255,0.85)';
+      ctx.lineWidth = 2;
+      ctx.strokeRect(sx+1, sy+1, TILE-2, TILE-2);
+      // reach indicator (if out of reach, red)
+      const playerTile = worldToTile(player.x, player.y + player.h/2);
+      const dist = distanceInTiles(t, playerTile);
+      if(dist > MAX_REACH){
+        ctx.fillStyle = 'rgba(255,80,80,0.18)';
+        ctx.fillRect(sx, sy, TILE, TILE);
+      } else {
+        ctx.fillStyle = 'rgba(255,255,255,0.06)';
+        ctx.fillRect(sx, sy, TILE, TILE);
+      }
+    }
+  }
+
+  // draw player
+  const px = player.x - cam.x - player.w/2;
+  const py = player.y - cam.y - player.h/2;
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.12)';
+  ctx.beginPath();
+  ctx.ellipse(px+player.w/2, py+player.h-4, player.w*0.8, 6, 0, 0, Math.PI*2);
+  ctx.fill();
+  // body
+  ctx.fillStyle = '#ffdd99';
+  ctx.fillRect(px, py, player.w, player.h);
+  // eyes
+  ctx.fillStyle = '#2b2b2b';
+  ctx.fillRect(px+5, py+8, 3,3);
+  ctx.fillRect(px+player.w-9, py+8, 3,3);
+
+  // HUD: small crosshair in center of canvas for aesthetics
+  ctx.strokeStyle = 'rgba(0,0,0,0.08)';
+  ctx.beginPath(); ctx.moveTo(vw/2-6, vh/2); ctx.lineTo(vw/2+6, vh/2); ctx.moveTo(vw/2, vh/2-6); ctx.lineTo(vw/2, vh/2+6); ctx.stroke();
+
+  // final: small fps / info
+  ctx.fillStyle = 'rgba(0,0,0,0.45)';
+  ctx.fillRect(10, vh-36, 150, 26);
+  ctx.fillStyle = '#fff';
+  ctx.font = '12px sans-serif';
+  ctx.fillText(`Pos: ${Math.floor(player.x/TILE)}, ${Math.floor(player.y/TILE)}`, 16, vh-18);
+
+  // update hotbar selection highlight DOM
+  renderHotbar();
+}
+
+// ----- Game Loop -----
+let lastTime = 0;
+function loop(t){
+  const dt = t - lastTime;
+  lastTime = t;
+  applyPhysics();
+  draw();
+  requestAnimationFrame(loop);
+}
+requestAnimationFrame(loop);
+
+// initial HUD update
+updateHUD();
+
+// ----- Keyboard actions for mining/placing using mouse pointer location -----
+window.addEventListener('keydown', (e)=>{
+  if(e.key === 'e'){ // quick dig (E)
+    simulateDig();
+  } else if(e.key === 'q'){ // place (Q)
+    simulatePlace();
+  }
+});
+// also allow spacebar jump alias handled earlier
+
+// ----- Simple instructions / adapt for tablet click -----
+// tap on canvas: left click dig, two-finger tap to place? We'll allow long-press to place
+let pressTimer = null;
+canvas.addEventListener('pointerdown', (e)=>{
+  if(e.pointerType === 'touch'){
+    pressTimer = setTimeout(()=>{ // long press -> place
+      const t = tileUnderCursor(); placeAt(t.tx, t.ty);
+    }, 400);
+  }
+});
+canvas.addEventListener('pointerup', (e)=>{
+  if(pressTimer){ clearTimeout(pressTimer); pressTimer = null; }
+});
+
+// ----- Prevent accidental dragging outside canvas (for touch) -----
+canvas.addEventListener('touchmove', e=> e.preventDefault(), {passive:false});
+
+// ----------------- end of game code -----------------
+  </script>
+</body>
+</html>
